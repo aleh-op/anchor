@@ -198,6 +198,13 @@ impl Drop for SecurityDescriptor {
     }
 }
 
+/// `path`, NUL-terminated for a `W` call. Never through `to_string_lossy`: a
+/// name can hold an unpaired surrogate, and replacing it names another file.
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
 /// Replaces `path`'s DACL with one granting this user alone, protected from
 /// inheriting its parent's.
 ///
@@ -213,12 +220,7 @@ pub fn restrict_to_current_user(path: &Path) -> Result<()> {
     let user = UserSid::current()?;
     let sd = SecurityDescriptor::owner_only_dir(&user)?;
     let dacl = sd.dacl()?;
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+    let wide = wide_path(path);
     // SAFETY: a NUL-terminated path and a DACL that lives as long as `sd`.
     let rc = unsafe {
         SetNamedSecurityInfoW(
@@ -298,12 +300,7 @@ pub fn handle_sddl(handle: BorrowedHandle<'_>) -> Result<String> {
 /// The DACL of the file or directory at `path`, as SDDL.
 pub fn path_sddl(path: &Path) -> Result<String> {
     use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+    let wide = wide_path(path);
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: a NUL-terminated path; `sd` is freed below.
     let rc = unsafe {
@@ -359,4 +356,24 @@ fn format_sddl(sd: PSECURITY_DESCRIPTOR, info: u32) -> Result<String> {
         Ok(text.trim_end_matches('\0').to_string())
     };
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory whose name is not valid UTF-16 is still the one restricted.
+    #[test]
+    fn an_unpaired_surrogate_in_a_path_names_the_same_directory() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let name = std::ffi::OsString::from_wide(&[u16::from(b'a'), 0xD800]);
+        let dir = root.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+
+        restrict_to_current_user(&dir).unwrap();
+        let sddl = path_sddl(&dir).unwrap();
+        assert!(sddl.starts_with("D:P"), "not a protected DACL: {sddl}");
+    }
 }
