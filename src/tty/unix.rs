@@ -142,6 +142,16 @@ const RESTORE_SIGNALS: [libc::c_int; 4] =
 
 fn install_restore_handlers() {
     for signum in RESTORE_SIGNALS {
+        // SAFETY: querying a disposition into a sigaction we own.
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        let queried = unsafe { libc::sigaction(signum, std::ptr::null(), &mut current) };
+        // Inherited from `nohup` or a supervisor: the caller arranged for this
+        // signal to do nothing, and re-raising would make it fatal. Asked
+        // first, not undone after, so there is no window in which it is.
+        if queried == 0 && current.sa_sigaction == libc::SIG_IGN {
+            continue;
+        }
         // SAFETY: installing a handler that only loads an atomic, calls
         // `tcsetattr`, and re-raises — all async-signal-safe.
         unsafe {
@@ -422,6 +432,19 @@ mod raw_mode_tests {
             libc::close(master);
             libc::close(slave);
         }
+    }
+
+    /// A signal that arrived ignored stays ignored: under `nohup`, a SIGHUP
+    /// the caller arranged to survive must not become fatal.
+    #[test]
+    fn an_inherited_ignore_is_left_alone() {
+        let _serialised = TEST_LOCK.lock();
+        // SAFETY: changing a disposition this test puts back below.
+        let previous = unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        install_restore_handlers();
+        // SAFETY: as above; returns what the install left in place.
+        let left = unsafe { libc::signal(libc::SIGHUP, previous) };
+        assert_eq!(left, libc::SIG_IGN, "an ignored SIGHUP was made fatal");
     }
 
     /// Entering raw mode installs the handlers for every signal that ends
