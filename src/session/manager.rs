@@ -137,8 +137,8 @@ impl SessionManager {
         let fanout = Arc::new(Mutex::new(Fanout::new(log)));
 
         // The row exists before the child can produce a byte. Best effort: a
-        // failed write here does not stop a working session, it only means a
-        // restart will not know this one existed.
+        // failed write here does not stop a working session. `list` unions the
+        // live sessions in, so only a restart forgets this one.
         if let Some(store) = &self.store {
             let row = model::Session {
                 id: id.clone(),
@@ -339,16 +339,16 @@ impl SessionManager {
     ///
     /// The in-memory twin of [`Store::list_filtered`](crate::store::Store::list_filtered):
     /// same AND-across-keys rule, against sessions this manager still holds.
+    ///
+    /// Filters a copy: `label` holds a session's labels across a store write,
+    /// and waiting on that under the directory lock would stall every lookup.
     pub fn list_filtered(&self, filter: &BTreeMap<String, String>) -> Vec<Arc<Session>> {
-        self.sessions
-            .lock()
-            .iter()
-            .filter(|s| {
-                let labels = s.labels.lock();
-                filter.iter().all(|(k, v)| labels.get(k) == Some(v))
-            })
-            .map(Arc::clone)
-            .collect()
+        let mut sessions = self.list();
+        sessions.retain(|s| {
+            let labels = s.labels.lock();
+            filter.iter().all(|(k, v)| labels.get(k) == Some(v))
+        });
+        sessions
     }
 
     /// Marks a row whose child never started, and returns the error that

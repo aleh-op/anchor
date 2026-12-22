@@ -764,8 +764,9 @@ fn op_list(id: u64, line: &str, state: &State) -> Value {
         Ok(r) => r,
         Err(e) => return e,
     };
-    // The store is the full history: live sessions plus the rows a restart
-    // turned into `lost`. Live state is folded over it below.
+    // The store is the history, including the rows a restart turned into
+    // `lost`. Live state is folded over it below, and a live session with no
+    // row -- its insert failed -- is added.
     //
     // Through `stored_rows`, not `state.store()`: the fold calls
     // `Session::snapshot`, and a store guard still live at that point is
@@ -773,11 +774,16 @@ fn op_list(id: u64, line: &str, state: &State) -> Value {
     // `SessionManager::label` (#19). A `match` scrutinee would have held it
     // for the whole arm.
     match state.stored_rows(&req.filter) {
-        Ok(sessions) => {
-            let sessions: Vec<Value> = sessions
-                .iter()
-                .map(|row| proto::session_json(&merge_live(row, state)))
-                .collect();
+        Ok(rows) => {
+            let mut sessions: Vec<_> = rows.iter().map(|row| merge_live(row, state)).collect();
+            for live in state.manager.list_filtered(&req.filter) {
+                if !rows.iter().any(|row| row.id == live.id) {
+                    sessions.push(live.snapshot());
+                }
+            }
+            // Newest first, as the store orders them.
+            sessions.sort_by(|a, b| b.id.cmp(&a.id));
+            let sessions: Vec<Value> = sessions.iter().map(proto::session_json).collect();
             proto::ok(id, json!({ "sessions": sessions }))
         }
         // The store failing to read is not a bad filter.

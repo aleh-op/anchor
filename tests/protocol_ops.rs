@@ -711,3 +711,37 @@ async fn the_resize_range_message_comes_from_the_range() {
         "{reply}"
     );
 }
+
+/// A session whose row could not be written is still running, so `list` must
+/// show it: a client that cannot find it by label starts a duplicate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_session_with_no_stored_row_is_listed() {
+    let h = harness();
+    let mut client = Client::connect(&h.socket);
+    let stored = create_echo(&mut client, "stored", json!({ "wm.item": "a" }));
+
+    // Fails the insert and nothing else, as a full disk would.
+    let db = rusqlite::Connection::open(h._dir.path().join("data/anchor.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON sessions
+         BEGIN SELECT RAISE(FAIL, 'refused by the test'); END;",
+    )
+    .unwrap();
+    let rowless = create_echo(&mut client, "rowless", json!({ "wm.item": "b" }));
+    let rows: i64 = db
+        .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1, "the insert was meant to fail");
+
+    let mut listed = |filter: Value| -> Vec<String> {
+        client.ok("list", json!({ "filter": filter }))["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(listed(json!({})), [rowless.clone(), stored.clone()]);
+    assert_eq!(listed(json!({ "wm.item": "b" })), [rowless]);
+    assert_eq!(listed(json!({ "wm.item": "a" })), [stored]);
+}
