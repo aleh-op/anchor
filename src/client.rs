@@ -3,7 +3,7 @@
 //! Synchronous on purpose: the consumers are a CLI and its tests, where a
 //! runtime buys nothing and a thread per direction is the simpler shape.
 //!
-//! The transport is [`Stream`]: a `UnixStream` on Unix, a [`PipeStream`] on
+//! The transport is [`Stream`]: a `UnixStream` on Unix, a `PipeStream` on
 //! Windows. A type alias rather than a trait (docs/09-windows.md §3.1): the
 //! pipe type offers the handful of `UnixStream` methods this file calls —
 //! `connect`, `try_clone`, `shutdown`, `Read`/`Write` — under the same
@@ -230,7 +230,7 @@ impl Interrupt {
     ///
     /// A named pipe has no `shutdown` (docs/09-windows.md §4.1), so on
     /// Windows the same call signals the stream's stop event and the blocked
-    /// read cancels its own I/O (`CancelIoEx`) — see [`PipeStream`].
+    /// read cancels its own I/O (`CancelIoEx`) — see `PipeStream`.
     pub fn stop(&self) {
         let _ = self.socket.shutdown(std::net::Shutdown::Both);
     }

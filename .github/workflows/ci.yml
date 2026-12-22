@@ -54,6 +54,11 @@ jobs:
       # Clippy on both too: the platform conditionals live in pty.rs, and a
       # lint that only fires under one cfg is only seen under one runner.
       - run: cargo clippy --all-targets -- -D warnings
+      # Every platform documents its own cfg, so a link that resolves on only
+      # one of them is broken on the others (#40).
+      - run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
       # `cargo test` is green when a suite is cfg-gated down to nothing -- the
       # history the comment on the clippy step above describes. Count what
       # would run, the way scripts/check-citations.py refuses to pass having
@@ -103,6 +108,9 @@ jobs:
             target
           key: windows-latest-cargo-${{ hashFiles('Cargo.lock') }}
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
       # Every ConPTY fixture writes its own name here as its last statement,
       # and the step after this one refuses to pass unless each fixture the
       # binary lists did. RUNNER_TEMP is fresh per job, which matters: a

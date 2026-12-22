@@ -239,7 +239,7 @@ impl Session {
     }
 
     /// Applies a new PTY size, coalesced to at most one per
-    /// [`RESIZE_COALESCE_WINDOW`], keeping the latest.
+    /// `RESIZE_COALESCE_WINDOW`, keeping the latest.
     ///
     /// There is exactly one effective size per session; arbitrating between
     /// clients is the lease's job, not a negotiation between them.
