@@ -400,7 +400,10 @@ pub async fn serve(listener: Listener, state: State) -> Result<()> {
                 tokio::spawn(async move {
                     let (read, write) = stream.into_split();
                     if let Err(e) = handle_connection(read, write, state).await {
-                        tracing::warn!(error = %e, "connection ended with an error");
+                        tracing::warn!(
+                            error = format_args!("{e:#}"),
+                            "connection ended with an error"
+                        );
                     }
                 });
             }
@@ -468,7 +471,10 @@ pub async fn serve(listener: Listener, state: State) -> Result<()> {
         tokio::spawn(async move {
             let (read, write) = tokio::io::split(connected);
             if let Err(e) = handle_connection(read, write, state).await {
-                tracing::warn!(error = %e, "connection ended with an error");
+                tracing::warn!(
+                    error = format_args!("{e:#}"),
+                    "connection ended with an error"
+                );
             }
         });
     }
@@ -787,7 +793,7 @@ fn op_list(id: u64, line: &str, state: &State) -> Value {
             proto::ok(id, json!({ "sessions": sessions }))
         }
         // The store failing to read is not a bad filter.
-        Err(e) => proto::error(id, ErrorCode::Internal, e.to_string()),
+        Err(e) => store_failed(id, &e),
     }
 }
 
@@ -876,7 +882,7 @@ fn label_stored(id: u64, req: &LabelReq, state: &State) -> Value {
         Ok(()) => proto::ok(id, json!({ "labels": labels })),
         // The labels were already validated above; a failure here is the
         // store's.
-        Err(e) => proto::error(id, ErrorCode::Internal, e.to_string()),
+        Err(e) => store_failed(id, &e),
     }
 }
 
@@ -923,7 +929,7 @@ fn op_resize(id: u64, line: &str, state: &State) -> Value {
     }
     match session.resize(req.cols, req.rows) {
         Ok(()) => proto::ok(id, json!({ "cols": req.cols, "rows": req.rows })),
-        Err(e) => proto::error(id, ErrorCode::AlreadyExited, e.to_string()),
+        Err(e) => proto::error(id, ErrorCode::AlreadyExited, format!("{e:#}")),
     }
 }
 
@@ -965,7 +971,7 @@ async fn op_terminate(id: u64, line: &str, state: &State) -> Value {
                 "exit_code": session.snapshot().exit_code,
             }),
         ),
-        Ok(Err(e)) => proto::error(id, ErrorCode::AlreadyExited, e.to_string()),
+        Ok(Err(e)) => proto::error(id, ErrorCode::AlreadyExited, format!("{e:#}")),
         // The blocking task itself failed or panicked. The session's state
         // is unknown, and `already_exited` would be a claim that it is
         // gone -- the one thing this cannot know.

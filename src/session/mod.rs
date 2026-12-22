@@ -306,7 +306,7 @@ impl Session {
         };
         if let Some((cols, rows)) = pending {
             if let Err(e) = self.apply_resize(cols, rows) {
-                tracing::debug!(session = %self.id, error = %e, "deferred resize failed");
+                tracing::debug!(session = %self.id, error = format_args!("{e:#}"), "deferred resize failed");
             }
         }
     }

@@ -418,7 +418,7 @@ async fn pump_input(
                     tracing::debug!(session = %session.id, "resize from a non-controller; ignored");
                 }
                 Err(Some(e)) => {
-                    tracing::debug!(session = %session.id, error = %e, "resize rejected");
+                    tracing::debug!(session = %session.id, error = format_args!("{e:#}"), "resize rejected");
                 }
             }
             continue;
@@ -463,7 +463,7 @@ async fn pump_input(
             // closing the stream silently. Keep reading: this half exists to
             // notice the client disconnecting, and the client has not.
             Ok(Err(Some(e))) => {
-                tracing::debug!(session = %session.id, error = %e, "input rejected");
+                tracing::debug!(session = %session.id, error = format_args!("{e:#}"), "input rejected");
             }
             Err(e) => {
                 tracing::warn!(session = %session.id, error = %e, "input write panicked");

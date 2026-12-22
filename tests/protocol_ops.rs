@@ -745,3 +745,25 @@ async fn a_live_session_with_no_stored_row_is_listed() {
     assert_eq!(listed(json!({ "wm.item": "b" })), [rowless]);
     assert_eq!(listed(json!({ "wm.item": "a" })), [stored]);
 }
+
+/// The errno the kernel reported reaches the client. "opening the output log"
+/// without it once cost an investigation that `ENOSPC` would have ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_storage_failure_names_the_cause() {
+    let h = harness();
+    let mut client = Client::connect(&h.socket);
+
+    // A file where the sessions directory belongs: `ENOTDIR`, for root too.
+    let sessions = h._dir.path().join("data/sessions");
+    std::fs::remove_dir(&sessions).unwrap();
+    std::fs::write(&sessions, b"").unwrap();
+
+    let reply = client.call(
+        "create",
+        json!({ "spec": { "command": "/bin/sh", "args": [], "cwd": "/" } }),
+    );
+    assert_eq!(reply["error"]["code"], "internal", "{reply}");
+    let message = reply["error"]["message"].as_str().unwrap();
+    let cause = std::io::Error::from_raw_os_error(libc::ENOTDIR).to_string();
+    assert!(message.contains(&cause), "the cause is missing: {message}");
+}

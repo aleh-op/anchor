@@ -73,7 +73,7 @@ impl OutputPersister {
                             .map_err(|e| (id.clone(), e)),
                     };
                     if let Err((id, e)) = result {
-                        tracing::warn!(session = %id, error = %e, "persisting a session row failed");
+                        tracing::warn!(session = %id, error = format_args!("{e:#}"), "persisting a session row failed");
                     }
                 }
             })

@@ -33,6 +33,9 @@ const OUTPUT_BYTES_PERSIST_INTERVAL_MS: i64 = 1_000;
 pub use crate::pty::SIZE_RANGE;
 
 /// Why a create was refused. Each maps onto a protocol error code.
+///
+/// `{0:#}` on the `anyhow` variants: `{0}` prints only the outermost context
+/// and drops the errno underneath it.
 #[derive(Debug, thiserror::Error)]
 pub enum CreateError {
     #[error("cwd is not a directory: {0}")]
@@ -43,9 +46,9 @@ pub enum CreateError {
     InvalidLabel(#[from] model::labels::InvalidLabel),
     #[error("cols and rows must be between 1 and 1000, got {cols}x{rows}")]
     InvalidSize { cols: u16, rows: u16 },
-    #[error("session storage: {0}")]
+    #[error("session storage: {0:#}")]
     Log(#[from] anyhow::Error),
-    #[error("spawning the child: {0}")]
+    #[error("spawning the child: {0:#}")]
     Spawn(#[source] anyhow::Error),
     #[error("no such session")]
     NotFound,
@@ -158,7 +161,7 @@ impl SessionManager {
             };
             let mut store = lock(store);
             if let Err(e) = store.insert(&row) {
-                warn!(session = %id, error = %e, "persisting the new session row failed");
+                warn!(session = %id, error = format_args!("{e:#}"), "persisting the new session row failed");
             }
         }
 
@@ -209,7 +212,7 @@ impl SessionManager {
 
         if let (Some(store), Some(pid)) = (&self.store, spawned.pid) {
             if let Err(e) = lock(store).set_pid(&id, pid) {
-                warn!(session = %id, error = %e, "persisting the pid failed");
+                warn!(session = %id, error = format_args!("{e:#}"), "persisting the pid failed");
             }
         }
 
@@ -328,7 +331,7 @@ impl SessionManager {
         if let Some(store) = &self.store {
             let mut store = lock(store);
             if let Err(e) = store.replace_labels(id, &labels) {
-                warn!(session = %id, error = %e, "persisting labels failed");
+                warn!(session = %id, error = format_args!("{e:#}"), "persisting labels failed");
             }
         }
         drop(guard);
@@ -361,7 +364,7 @@ impl SessionManager {
     fn fail_row(&self, id: &str, error: CreateError) -> CreateError {
         if let Some(store) = &self.store {
             if let Err(e) = lock(store).mark_spawn_failed(id, crate::now_ms()) {
-                warn!(session = %id, error = %e, "recording a failed spawn failed");
+                warn!(session = %id, error = format_args!("{e:#}"), "recording a failed spawn failed");
             }
         }
         error
@@ -510,7 +513,7 @@ fn spawn_exit_listener(
                 let snapshot = session.snapshot();
                 let store = lock(store);
                 if let Err(e) = store.mark_exited(&snapshot) {
-                    warn!(session = %session.id, error = %e, "persisting the exit failed");
+                    warn!(session = %session.id, error = format_args!("{e:#}"), "persisting the exit failed");
                 }
             }
 
@@ -580,6 +583,18 @@ fn resolve_executable(command: &str, cwd: &Path, login_shell: bool) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// Resource exhaustion is what reaches `Spawn`, so its errno is the point.
+    #[test]
+    fn a_failed_spawn_renders_its_cause() {
+        let emfile = std::io::Error::from_raw_os_error(libc::EMFILE);
+        let cause = emfile.to_string();
+        let error = CreateError::Spawn(anyhow::Error::from(emfile).context("spawn_command"));
+        assert_eq!(
+            error.to_string(),
+            format!("spawning the child: spawn_command: {cause}")
+        );
+    }
 
     /// Both exits with no status, from the listener to the stored row. A real
     /// kill timeout needs a child SIGKILL cannot end, so the PTY layer's
