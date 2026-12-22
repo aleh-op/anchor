@@ -200,7 +200,7 @@ pub fn login_shell_path() -> String {
 
 /// Windows has no login shell. This is the user's command interpreter, which
 /// is what a caller asking for "the shell" means there; `login_shell` itself
-/// never uses it (see [`login_shell_wrapper`]). Same empty-is-unset rule as
+/// never uses it (see `login_shell_wrapper`). Same empty-is-unset rule as
 /// the Unix arm, for the same reason.
 #[cfg(windows)]
 pub fn login_shell_path() -> String {
