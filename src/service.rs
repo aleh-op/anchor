@@ -174,6 +174,17 @@ mod platform {
         );
     }
 
+    fn print_agent() -> std::io::Result<std::process::Output> {
+        let uid = unsafe { libc::getuid() };
+        Command::new("launchctl")
+            .args(["print", &format!("gui/{uid}/{LABEL}")])
+            .output()
+    }
+
+    fn loaded() -> bool {
+        print_agent().is_ok_and(|o| o.status.success())
+    }
+
     pub(super) fn install() -> Result<Outcome> {
         let exe = anchord_path()?;
         warn_if_build_output(&exe);
@@ -197,21 +208,31 @@ mod platform {
         // in practice is the opposite of what this command promises, and
         // sessions outliving their clients is the property anchor exists
         // for. Compare first, act only on a real difference.
-        if fs::read_to_string(&path).is_ok_and(|current| current == plist) {
+        //
+        // An agent that is not loaded is a real difference: the file alone
+        // starts nothing until the next login, and `status` sends the user
+        // here to fix exactly that.
+        let loaded = loaded();
+        let unchanged = fs::read_to_string(&path).is_ok_and(|current| current == plist);
+        if loaded && unchanged {
             return Ok(Outcome::Installed(path));
         }
 
-        // The registration really is changing, so the restart is the point
-        // rather than a side effect -- but it still costs the live sessions,
-        // and the user is told so rather than finding out.
-        if path.exists() {
-            bootout(&path);
-            eprintln!(
-                "note: the registration changed, so anchord was restarted. Any sessions it \
-                 was holding are gone (docs/07-lifecycle.md)."
-            );
+        if !unchanged {
+            // The registration really is changing, so the restart is the
+            // point rather than a side effect -- but it still costs the live
+            // sessions, and the user is told so rather than finding out.
+            if path.exists() {
+                bootout(&path);
+            }
+            if loaded {
+                eprintln!(
+                    "note: the registration changed, so anchord was restarted. Any sessions it \
+                     was holding are gone (docs/07-lifecycle.md)."
+                );
+            }
+            fs::write(&path, plist).with_context(|| format!("writing {}", path.display()))?;
         }
-        fs::write(&path, plist).with_context(|| format!("writing {}", path.display()))?;
 
         if !bootstrap(&path) {
             eprintln!(
@@ -266,14 +287,10 @@ mod platform {
         if !path.exists() {
             return Ok("not installed".into());
         }
-        let uid = unsafe { libc::getuid() };
-        let listed = Command::new("launchctl")
-            .args(["print", &format!("gui/{uid}/{LABEL}")])
-            .output();
         Ok(format!(
             "installed at {}\n{}",
             path.display(),
-            launchd_state(listed)
+            launchd_state(print_agent())
         ))
     }
 
@@ -357,13 +374,17 @@ mod platform {
         // Unchanged registration, nothing to do -- the same rule as macOS,
         // for a weaker reason: there is no `bootout` here to kill sessions
         // with, but running `enable --now` to achieve nothing still reports
-        // work that did not happen.
-        if fs::read_to_string(&path).is_ok_and(|current| current == unit) {
+        // work that did not happen. A unit that is not running is something
+        // to do, and what `status` sends the user here for.
+        let unchanged = fs::read_to_string(&path).is_ok_and(|current| current == unit);
+        if unchanged && systemctl(&["is-active", UNIT]) {
             return Ok(Outcome::Installed(path));
         }
-        let existed = path.exists();
+        let changed = path.exists() && !unchanged;
 
-        fs::write(&path, unit).with_context(|| format!("writing {}", path.display()))?;
+        if !unchanged {
+            fs::write(&path, unit).with_context(|| format!("writing {}", path.display()))?;
+        }
 
         // `daemon-reload` makes systemd re-read the unit file; it does not
         // restart anything, and `enable --now` on an already-active unit is
@@ -382,7 +403,7 @@ mod platform {
                  start at next login. Run `anchor service status` to check.",
                 path.display()
             );
-        } else if existed {
+        } else if changed {
             eprintln!(
                 "note: the registration changed. A running anchord keeps the old one until \
                  it next starts; restart it yourself when its sessions can afford it."

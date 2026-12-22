@@ -125,7 +125,10 @@ What it deliberately does **not** do:
   is not an error, does not stack two registrations, and — the part that
   costs something when it is got wrong — does not touch the running daemon.
   `install` renders the registration, compares it against the one on disk,
-  and returns without acting when the two are identical. Replacing a
+  and returns without acting when the two are identical **and the service
+  manager has it loaded**. A matching file that is not loaded is loaded, with
+  nothing stopped first; that is the state `status` answers with "run
+  `anchor service install` again". Replacing a
   registration on macOS means `launchctl bootout`, which stops anchord, and
   every session it was holding loses its master with it (the boundary above). An install
   that is idempotent on paper and kills live sessions in practice would
