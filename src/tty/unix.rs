@@ -19,9 +19,8 @@ struct Saved {
     original: std::cell::UnsafeCell<std::mem::MaybeUninit<libc::termios>>,
 }
 
-// SAFETY: the `UnsafeCell` is written exactly once, before `RESTORE_FD` is
-// set to anything but -1, and only read after observing a non-negative
-// `RESTORE_FD` with `Acquire`.
+// SAFETY: the `UnsafeCell` is written only while `RESTORE_FD` is -1, and only
+// read after observing a non-negative `RESTORE_FD` with `Acquire`.
 unsafe impl Sync for Saved {}
 
 /// Uninitialised until `enter_on` writes it, which is exactly what
@@ -53,7 +52,7 @@ fn restore_saved() {
     let fd = RESTORE_FD.load(std::sync::atomic::Ordering::Acquire);
     if fd >= 0 {
         // SAFETY: `fd` was published after `original` was written, so the
-        // value behind the cell is initialised and never mutated again.
+        // value behind the cell is initialised and not mutated while it is.
         unsafe { libc::tcsetattr(fd, libc::TCSANOW, (*SAVED.original.get()).as_ptr()) };
     }
 }
@@ -104,8 +103,8 @@ impl RawMode {
         // no-op, so publishing early costs nothing; publishing late leaves a
         // window in which a signal finds the terminal raw and nothing
         // wired up to undo it.
-        // SAFETY: single write before `RESTORE_FD` is published; attach is
-        // the only caller and enters raw mode once.
+        // SAFETY: written before `RESTORE_FD` is published; attach is the only
+        // caller and drops one guard, unpublishing it, before the next.
         unsafe { (*SAVED.original.get()).write(original) };
         RESTORE_FD.store(fd, std::sync::atomic::Ordering::Release);
         install_restore_handlers();

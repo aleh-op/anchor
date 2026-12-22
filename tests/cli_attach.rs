@@ -7,14 +7,16 @@
 
 #![cfg(unix)]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anchor::client::Client;
-use serde_json::json;
+use anchor::proto::frame;
+use serde_json::{json, Value};
 
 fn bin(name: &str) -> PathBuf {
     let mut path = std::env::current_exe().expect("test binary path");
@@ -816,9 +818,10 @@ fn a_daemon_that_dies_mid_attach_is_an_error() {
             .read_to_string(&mut stderr)
             .expect("reading stderr");
 
-        assert!(
-            !status.success(),
-            "the {role} reported a clean exit after its daemon died"
+        assert_eq!(
+            status.code(),
+            Some(3),
+            "the {role}'s exit does not tell a lost daemon from a detach"
         );
         assert!(
             stderr.contains("connection to anchord ended"),
@@ -1086,4 +1089,185 @@ fn a_resize_after_attaching_reaches_the_session() {
         libc::close(master);
         libc::close(slave);
     }
+}
+
+/// A daemon whose connections the test ends when it chooses. Every request is
+/// answered `ok`; an attach hands its `from` and its socket to the test.
+struct ScriptedDaemon {
+    socket: PathBuf,
+    attaches: std::sync::mpsc::Receiver<(u64, UnixStream)>,
+}
+
+impl ScriptedDaemon {
+    fn start(tag: &str) -> Self {
+        let socket = PathBuf::from(format!("/tmp/anchor-fake-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).expect("binding the scripted daemon");
+        let (tx, attaches) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let tx = tx.clone();
+                std::thread::spawn(move || Self::answer(stream, &tx));
+            }
+        });
+        Self { socket, attaches }
+    }
+
+    fn answer(mut stream: UnixStream, attaches: &std::sync::mpsc::Sender<(u64, UnixStream)>) {
+        let mut lines = BufReader::new(stream.try_clone().expect("cloning"));
+        let mut line = String::new();
+        while lines.read_line(&mut line).is_ok_and(|n| n > 0) {
+            let request: Value = serde_json::from_str(&line).expect("a request");
+            line.clear();
+            let reply = json!({ "id": request["id"], "ok": true, "control": true });
+            writeln!(stream, "{reply}").expect("replying");
+            if request["op"] == "attach" {
+                let from = request["from"].as_u64().expect("from");
+                let _ = attaches.send((from, stream));
+                return;
+            }
+        }
+    }
+
+    fn next_attach(&self) -> (u64, UnixStream) {
+        self.attaches
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the client never attached")
+    }
+}
+
+impl Drop for ScriptedDaemon {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+fn wait_for_exit(child: &mut Child) -> std::process::ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("anchor attach never exited");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The daemon closes the connection while the session runs -- what it does to
+/// a client that falls behind -- and attach picks the stream up at the byte
+/// after the last one it printed (anchor#36).
+#[test]
+fn a_dropped_connection_resumes_where_the_output_stopped() {
+    let daemon = ScriptedDaemon::start("resume");
+    let mut attach = Command::new(bin("anchor"))
+        .args(["--socket", daemon.socket.to_str().unwrap(), "attach", "x"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawning anchor attach");
+    let _stdin = attach.stdin.take();
+
+    let (from, mut first) = daemon.next_attach();
+    assert_eq!(from, 0);
+    first
+        .write_all(&frame::encode(frame::OUTPUT, 0, b"hello "))
+        .unwrap();
+    drop(first);
+
+    let (from, mut second) = daemon.next_attach();
+    assert_eq!(from, 6, "resumed from the wrong offset");
+    second
+        .write_all(&frame::encode(frame::OUTPUT, 6, b"world"))
+        .unwrap();
+    second
+        .write_all(&frame::encode(frame::EXIT, 11, &0i32.to_le_bytes()))
+        .unwrap();
+
+    assert_eq!(wait_for_exit(&mut attach).code(), Some(0));
+    let mut stdout = String::new();
+    attach
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    assert_eq!(stdout, "hello world");
+}
+
+/// The order anchor#36 was reported in: the socket is gone, the reader has not
+/// noticed, and it is a resize that fails. That took the same path as `~.`
+/// and exited 0.
+///
+/// The reader is held up by a terminal nobody is draining: one frame larger
+/// than the pty buffers blocks it in its write to stdout.
+#[test]
+fn a_connection_closed_under_a_resize_is_not_a_detach() {
+    const OUTPUT: usize = 64 * 1024;
+    let daemon = ScriptedDaemon::start("resize");
+    let (master, slave) = open_pty();
+    set_window_size(master, 80, 24);
+    // SAFETY: live fds this test opened; each owner takes its own.
+    let (stdin, stdout, mut screen) = unsafe {
+        use std::os::fd::FromRawFd;
+        (
+            Stdio::from(std::os::fd::OwnedFd::from_raw_fd(libc::dup(slave))),
+            Stdio::from(std::os::fd::OwnedFd::from_raw_fd(slave)),
+            std::fs::File::from_raw_fd(master),
+        )
+    };
+    let mut attach = Command::new(bin("anchor"))
+        .args(["--socket", daemon.socket.to_str().unwrap(), "attach", "x"])
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawning anchor attach");
+
+    let (_, mut first) = daemon.next_attach();
+    first
+        .write_all(&frame::encode(frame::OUTPUT, 0, &[b'x'; OUTPUT]))
+        .unwrap();
+    drop(first);
+
+    // The first byte on screen means the reader is inside that write.
+    let mut byte = [0u8; 1];
+    screen.read_exact(&mut byte).expect("the client's output");
+    set_window_size(master, 120, 50);
+    // SAFETY: signalling a child this test spawned.
+    assert_eq!(unsafe { libc::kill(attach.id() as i32, libc::SIGWINCH) }, 0);
+    // Room for the resize to be sent and fail before the reader is freed.
+    std::thread::sleep(Duration::from_millis(500));
+    let mut rest = vec![0u8; OUTPUT - 1];
+    screen.read_exact(&mut rest).expect("the rest of the frame");
+
+    let (from, mut second) = daemon.next_attach();
+    assert_eq!(from, OUTPUT as u64);
+    second
+        .write_all(&frame::encode(frame::EXIT, from, &0i32.to_le_bytes()))
+        .unwrap();
+    assert_eq!(wait_for_exit(&mut attach).code(), Some(0));
+}
+
+/// Nothing to go back to: a distinct status, not a detach's 0.
+#[test]
+fn a_connection_that_cannot_be_resumed_exits_3() {
+    let daemon = ScriptedDaemon::start("gone");
+    let mut attach = Command::new(bin("anchor"))
+        .args(["--socket", daemon.socket.to_str().unwrap(), "attach", "x"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawning anchor attach");
+    let _stdin = attach.stdin.take();
+
+    let (_, first) = daemon.next_attach();
+    // Unlinked first, so no attempt to reconnect can find it.
+    std::fs::remove_file(&daemon.socket).unwrap();
+    drop(first);
+    assert_eq!(wait_for_exit(&mut attach).code(), Some(3));
 }

@@ -3,18 +3,30 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
-use anchor::client::{Client, Stream};
+use anchor::client::{Client, FrameStream, Stream};
 use anchor::paths::Paths;
 use anchor::proto::frame;
 use anchor::tty::{self, EscapeScanner, RawMode};
+
+/// `attach`'s status when anchord ended the connection and it could not be
+/// resumed. Its own code, so a wrapper can tell a drop, where the session may
+/// still be running, from a detach (0) and from any other failure (1).
+const EXIT_CONNECTION_LOST: u8 = 3;
+
+/// Marks the error `EXIT_CONNECTION_LOST` is for.
+#[derive(Debug, thiserror::Error)]
+#[error("the connection to anchord ended before the session did")]
+struct ConnectionLost;
 
 #[derive(Parser)]
 #[command(name = "anchor", about = "Talk to anchord", version)]
@@ -121,7 +133,21 @@ enum ServiceAction {
     Status,
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            if e.is::<ConnectionLost>() {
+                ExitCode::from(EXIT_CONNECTION_LOST)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
 
     // Rust ignores SIGPIPE at startup, which turns `anchor ls | head` into a
@@ -401,22 +427,105 @@ fn label(client: &mut Client, id: &str, changes: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// How one attached connection ended.
+enum End {
+    /// The user detached, or stdin closed.
+    Detached,
+    /// The session exited, and the daemon said so.
+    Exited,
+    /// The stream stopped without an exit frame: the daemon died, dropped
+    /// this client for falling behind, or lost step. The session may be fine.
+    Lost(anyhow::Error),
+}
+
+/// The user's side of an attach. Outlives any one connection: on Windows the
+/// keyboard owns a thread that is blocked reading stdin.
+struct UserInput {
+    keyboard: tty::Keyboard,
+    scanner: EscapeScanner,
+}
+
+/// The waits before each consecutive attempt to resume a lost connection.
+/// Running out of them is what gives up.
+const RECONNECT_DELAYS: [Duration; 5] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1600),
+];
+
+/// A connection that lasted this long, or delivered output, was working: the
+/// next loss starts the attempts afresh.
+const RECONNECT_SETTLED: Duration = Duration::from_secs(10);
+
 /// Raw-mode passthrough. No VT emulator: the user's terminal already is one.
+///
+/// A connection the daemon ends while the session runs is resumed from the
+/// last byte received (docs/04-protocol.md).
 fn attach(
-    mut client: Client,
-    socket: &std::path::Path,
+    client: Client,
+    socket: &Path,
     id: &str,
     want_control: bool,
     from: Option<u64>,
 ) -> Result<()> {
-    // Match the session to this terminal before any output arrives, so the
-    // replay is painted at the width it will keep.
-    //
-    // Watching starts before the size is read, so a resize racing the
-    // attach is remembered rather than lost: the stdin loop below sends
-    // whatever the handler recorded.
+    // Watching starts before the size is first read, so a resize racing the
+    // attach is remembered rather than lost: `forward_input` sends whatever
+    // the handler recorded.
     if want_control {
         tty::watch_resizes();
+    }
+    let mut input = UserInput {
+        keyboard: tty::Keyboard::new(),
+        scanner: EscapeScanner::new(),
+    };
+    let mut next = from.unwrap_or(0);
+    let mut attached = begin_attach(client, socket, id, want_control, next)?;
+    let mut attempts = RECONNECT_DELAYS.iter();
+    loop {
+        let (started, resumed_at) = (Instant::now(), next);
+        let (client, has_control) = attached;
+        let mut lost = match stream(client, has_control, &mut next, &mut input)? {
+            End::Detached | End::Exited => return Ok(()),
+            End::Lost(e) => e,
+        };
+        if next > resumed_at || started.elapsed() >= RECONNECT_SETTLED {
+            attempts = RECONNECT_DELAYS.iter();
+        }
+        eprintln!("\r\nanchor: connection lost; reconnecting\r");
+        attached = loop {
+            let Some(delay) = attempts.next() else {
+                return Err(lost.context(ConnectionLost));
+            };
+            std::thread::sleep(*delay);
+            let resumed = Client::connect(socket)
+                .and_then(|client| begin_attach(client, socket, id, want_control, next));
+            match resumed {
+                Ok(attached) => break attached,
+                Err(e) => lost = e,
+            }
+            // The daemon answered: there is no live session to go back to,
+            // and asking again will not change that.
+            let answer = lost.to_string();
+            if answer.starts_with("not_found:") || answer.starts_with("already_exited:") {
+                return Err(lost.context(ConnectionLost));
+            }
+        };
+    }
+}
+
+/// Sends the `attach`, returning the connection and whether it holds control.
+fn begin_attach(
+    mut client: Client,
+    socket: &Path,
+    id: &str,
+    want_control: bool,
+    from: u64,
+) -> Result<(Client, bool)> {
+    // Match the session to this terminal before any output arrives, so the
+    // replay is painted at the width it will keep.
+    if want_control {
         if let Some((cols, rows)) = tty::window_size() {
             let mut control = Client::connect(socket)?;
             let _ = control.call(
@@ -426,7 +535,6 @@ fn attach(
         }
     }
 
-    let from = from.unwrap_or(0);
     let ready = session_call(
         &mut client,
         "attach",
@@ -437,7 +545,15 @@ fn attach(
     if want_control && !has_control {
         eprintln!("anchor: another client holds the control lease; attached as an observer");
     }
+    Ok((client, has_control))
+}
 
+/// Runs one attached connection to its end, advancing `next` past every byte
+/// written to stdout.
+///
+/// `Err` is this side failing -- stdout gone, no raw mode -- which no
+/// reconnect would fix.
+fn stream(client: Client, has_control: bool, next: &mut u64, input: &mut UserInput) -> Result<End> {
     // Raw mode restores itself on every exit path, including an error.
     //
     // Only a controller has anything to type, so only a controller goes raw.
@@ -447,6 +563,9 @@ fn attach(
     // kills it. The terminal's output post-processing then turns the
     // session's `\r\n` into `\r\r\n`, and a carriage return at column 0 is
     // a no-op, so what the observer sees is unchanged.
+    //
+    // Held per connection, so between them, while a reconnect waits, ^C works
+    // for a controller too.
     //
     // Output is a separate question, and on Windows not a free one: a
     // console interprets escape sequences only when asked, so controller
@@ -466,95 +585,97 @@ fn attach(
     // The reader half runs on its own thread: stdin and the socket both
     // block, and neither may wait for the other.
     //
-    // `ended` is how the stdin loop below learns the session is over.
-    // Nothing wakes a blocking `read` on stdin, so without it a controller
-    // sits there after the session exited until the user happens to press
-    // a key -- the session is gone, the output thread has finished, and
-    // the terminal still looks attached.
+    // `ended` is how `forward_input` learns the stream is over. Nothing wakes
+    // a blocking `read` on stdin, so without it a controller sits there after
+    // the session exited until the user happens to press a key.
     let ended = Arc::new(AtomicBool::new(false));
-    // Set by this side before it shuts the socket down. A read that fails
-    // because *we* stopped it is the design; one that fails on its own is the
-    // daemon going away or the stream desynchronising, and must not be
-    // reported as a clean detach.
-    let stopped = Arc::new(AtomicBool::new(false));
     let output = {
         let ended = Arc::clone(&ended);
+        let from = *next;
         std::thread::Builder::new()
             .name("anchor-output".into())
             .spawn(move || {
-                let result = pump_output(frames);
+                let mut next = from;
+                let end = pump_output(frames, &mut next);
                 ended.store(true, Ordering::Release);
-                result
+                (end, next)
             })
             .context("spawning the output thread")?
     };
 
+    // An observer has nothing to send; it ends when the stream does.
+    let detached = has_control && forward_input(&mut writer, input, &ended);
     if has_control {
-        let mut scanner = EscapeScanner::new();
-        let mut keyboard = tty::Keyboard::new();
-        let mut buf = [0u8; 1024];
-        loop {
-            // Wait for a keystroke *or* for the session to end, rather
-            // than only for a keystroke. The poll timeout is what bounds
-            // how long the check is deferred; it is not a poll interval
-            // for input, which arrives as readability.
-            if ended.load(Ordering::Acquire) {
-                break;
-            }
-            // The window moved. One frame per observed change, carrying
-            // the size the terminal has now — the daemon coalesces the
-            // rest, and a drag that produced a hundred signals while this
-            // was blocked in `poll` is one frame here.
-            if tty::take_resize() {
-                if let Some((cols, rows)) = tty::window_size() {
-                    if write_resize(&mut writer, cols, rows).is_err() {
-                        break;
-                    }
-                }
-            }
-            let read = match keyboard.read(&mut buf, STDIN_POLL) {
-                tty::Input::Bytes(n) => n,
-                tty::Input::Idle => continue,
-                tty::Input::Closed => break,
-            };
-            let (forward, detach) = scanner.feed(&buf[..read]);
-            if !forward.is_empty() && write_input(&mut writer, &forward).is_err() {
-                break;
-            }
-            if detach {
-                break;
+        if !detached {
+            // A failed write says the daemon has closed, but the exit frame
+            // may still be in the socket: let the reader get to it.
+            let deadline = Instant::now() + LOST_DRAIN;
+            while !ended.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
-    } else {
-        // An observer has nothing to send; it ends when the stream does, and
-        // nothing stops it from here, so whatever ended it is the result.
-        return output.join().expect("the output thread panicked");
+        // Shut the socket down explicitly. Dropping the writer leaves the
+        // reader's own cloned fd open, so a detach from a quiet session would
+        // block here until the session happened to produce output — which for
+        // an idle shell is never.
+        interrupt.stop();
     }
-
-    // Shut the socket down explicitly. Dropping the writer leaves the
-    // reader's own cloned fd open, so a detach from a quiet session would
-    // block here until the session happened to produce output — which for
-    // an idle shell is never.
-    //
-    // If the output thread already ended by itself, its result is the
-    // answer: `ended` is set only after its read has returned, so a stop
-    // issued now cannot have caused it.
-    if !ended.load(Ordering::Acquire) {
-        stopped.store(true, Ordering::Release);
-    }
-    interrupt.stop();
     drop(writer);
-    let result = output.join().expect("the output thread panicked");
-    if stopped.load(Ordering::Acquire) {
-        return Ok(());
+    let (end, reached) = output.join().expect("the output thread panicked");
+    *next = reached;
+    match end {
+        // The stop above is what ended the read.
+        Ok(End::Lost(_)) if detached => Ok(End::Detached),
+        end => end,
     }
-    result
+}
+
+/// How long the reader is given to finish after a write has failed.
+const LOST_DRAIN: Duration = Duration::from_secs(2);
+
+/// Sends keystrokes and window sizes until the user leaves (`true`) or the
+/// connection does (`false`).
+fn forward_input(writer: &mut Stream, input: &mut UserInput, ended: &AtomicBool) -> bool {
+    let mut buf = [0u8; 1024];
+    loop {
+        // Wait for a keystroke *or* for the session to end, rather than only
+        // for a keystroke. The poll timeout is what bounds how long the check
+        // is deferred; it is not a poll interval for input, which arrives as
+        // readability.
+        if ended.load(Ordering::Acquire) {
+            return false;
+        }
+        // The window moved. One frame per observed change, carrying the size
+        // the terminal has now — the daemon coalesces the rest, and a drag
+        // that produced a hundred signals while this was blocked in `poll` is
+        // one frame here.
+        if tty::take_resize() {
+            if let Some((cols, rows)) = tty::window_size() {
+                if write_resize(writer, cols, rows).is_err() {
+                    return false;
+                }
+            }
+        }
+        let read = match input.keyboard.read(&mut buf, STDIN_POLL) {
+            tty::Input::Bytes(n) => n,
+            tty::Input::Idle => continue,
+            tty::Input::Closed => return true,
+        };
+        let (forward, detach) = input.scanner.feed(&buf[..read]);
+        let sent = forward.is_empty() || write_input(writer, &forward).is_ok();
+        if detach {
+            return true;
+        }
+        if !sent {
+            return false;
+        }
+    }
 }
 
 /// How long one wait for keystrokes lasts before the loop re-checks whether
 /// the session ended. Short enough that a finished session closes the
 /// terminal promptly, long enough not to spin.
-const STDIN_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+const STDIN_POLL: Duration = Duration::from_millis(100);
 
 /// Writes one input frame to the PTY.
 fn write_input(writer: &mut Stream, bytes: &[u8]) -> Result<()> {
@@ -583,21 +704,24 @@ fn write_resize(writer: &mut Stream, cols: u16, rows: u16) -> Result<()> {
     writer.flush().context("flushing a resize")
 }
 
-/// Writes output frames to stdout, unparsed, until the session exits.
+/// Writes output frames to stdout, unparsed, until the stream ends, keeping
+/// `next` one past the last byte written.
 ///
-/// A stream that ends any other way is an error, because from in here a
-/// detach, a daemon that died and a desynchronised stream all look the same:
-/// a failed read. The caller knows which of them it caused.
-fn pump_output(mut frames: anchor::client::FrameStream) -> Result<()> {
+/// From in here a detach, a daemon that died and a desynchronised stream all
+/// look the same: a failed read, `End::Lost`. The caller knows whether it
+/// caused it. `Err` is stdout failing.
+fn pump_output(mut frames: FrameStream, next: &mut u64) -> Result<End> {
     let mut stdout = tty::output();
     loop {
-        let (tag, _offset, payload) = frames
-            .read_frame()
-            .context("the connection to anchord ended before the session did")?;
+        let (tag, offset, payload) = match frames.read_frame() {
+            Ok(frame) => frame,
+            Err(e) => return Ok(End::Lost(e)),
+        };
         match tag {
             frame::OUTPUT => {
                 stdout.write_all(&payload)?;
                 stdout.flush()?;
+                *next = offset + payload.len() as u64;
             }
             frame::EXIT => {
                 let code = if payload.len() == 4 {
@@ -608,7 +732,7 @@ fn pump_output(mut frames: anchor::client::FrameStream) -> Result<()> {
                 // On stderr, so a piped transcript stays the session's own
                 // bytes and nothing else.
                 eprintln!("\r\nanchor: session exited ({code})\r");
-                return Ok(());
+                return Ok(End::Exited);
             }
             frame::LEASE if payload.first() == Some(&0) => {
                 eprintln!("\r\nanchor: control lease revoked\r");

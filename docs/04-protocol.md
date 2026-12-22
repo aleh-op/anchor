@@ -425,4 +425,19 @@ interprets escape sequences only when asked (`src/tty/windows.rs`).
 bytes the local terminal produced, and output goes to stdout unparsed. **No VT
 emulator** — the user's terminal already is one. Lift the shape from
 [teleport/cli/src/attach.rs](https://github.com/alehatsman/teleport/blob/main/cli/src/attach.rs),
-including the `~.` escape and the jittered reconnect backoff.
+including the `~.` escape. Its reconnect backoff is here without the jitter:
+one local daemon has no herd to spread out.
+
+A connection that ends without an `exit` frame while the user has not
+detached is resumed, from the byte after the last one written to stdout.
+Attempts back off over about three seconds, starting afresh once a connection
+has delivered output or lasted ten seconds. A keystroke in flight when the
+connection drops may be lost; output is not. The exit status says how the
+attach ended:
+
+| status | meaning |
+|---|---|
+| 0 | the user detached (or stdin closed), or the session exited |
+| 3 | anchord ended the connection and it could not be resumed. The session may still be running: ask `anchor get` |
+| 1 | anything else: no such session, stdout gone, no daemon to begin with |
+| 2 | bad usage |
