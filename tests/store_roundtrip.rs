@@ -239,3 +239,30 @@ fn a_resize_in_flight_does_not_land_on_an_exited_session() {
         "an exited session was resized after the fact"
     );
 }
+
+/// One session whose log cannot be stat'ed must not cost every other session
+/// its daemon. A plain file where the session directory belongs makes stat
+/// fail with `ENOTDIR`, which holds for root too, unlike a mode of `000`.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_log_is_skipped_and_the_rest_still_reconcile() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = paths(&dir);
+    let mut store = Store::open(&paths).unwrap();
+
+    let mut broken = sample_session();
+    broken.output_bytes = 42;
+    store.insert(&broken).unwrap();
+    std::fs::write(paths.session_dir(&broken.id), b"not a directory").unwrap();
+
+    let mut stale = sample_session();
+    stale.output_bytes = 4;
+    store.insert(&stale).unwrap();
+    std::fs::create_dir_all(paths.session_dir(&stale.id)).unwrap();
+    std::fs::write(paths.output_log(&stale.id), b"hello anchor").unwrap();
+
+    assert_eq!(store.reconcile_output_bytes(&paths).unwrap(), 1);
+    assert_eq!(store.get(&stale.id).unwrap().unwrap().output_bytes, 12);
+    // Not capped at zero: that would claim the transcript is gone.
+    assert_eq!(store.get(&broken.id).unwrap(), Some(broken));
+}

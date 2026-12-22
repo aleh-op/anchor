@@ -300,6 +300,9 @@ impl Store {
     /// crash inside that lag can leave the cap unrecorded and the offset
     /// short of what clients were handed.
     ///
+    /// A log that cannot be stat'ed for any reason but absence is skipped with
+    /// a warning, its row untouched.
+    ///
     /// Returns the number of rows corrected.
     pub fn reconcile_output_bytes(&self, paths: &Paths) -> Result<usize> {
         let mut stmt = self
@@ -320,9 +323,16 @@ impl Store {
             let file_len = match std::fs::metadata(paths.output_log(&id)) {
                 Ok(meta) => meta.len(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                // One dead session's directory must not stop the daemon from
+                // starting. The length is unknown, so the row stands as it is.
                 Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("stat {}", paths.output_log(&id).display()))
+                    tracing::warn!(
+                        session = %id,
+                        path = %paths.output_log(&id).display(),
+                        error = %e,
+                        "cannot stat the output log; its offset is not reconciled"
+                    );
+                    continue;
                 }
             };
 

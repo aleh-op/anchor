@@ -207,7 +207,8 @@ open SQLite (WAL), migrate
 mark sessions still "running"/"closing" as LOST (reason=daemon_restart)
     ↓
 reconcile each output_bytes against actual output.vt length
-    (larger of the two wins; a stream ahead of its file is capped)
+    (larger of the two wins; a stream ahead of its file is capped;
+     a log that cannot be stat'ed is warned about and skipped)
     ↓
 serve
 ```
