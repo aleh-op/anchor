@@ -119,6 +119,22 @@ What it deliberately does **not** do:
   row is `lost`. That boundary is
   the section above, and a shutdown path is not where it gets renegotiated.
 
+## Open files
+
+anchord raises its own soft `RLIMIT_NOFILE` to **4096** at startup, or to the
+hard limit if that is lower. A limit already higher is kept.
+
+launchd starts an agent at 256 and systemd at 1024. A live session holds four
+descriptors (the PTY master, the reader's and the writer's duplicates of it,
+and the log), so 256 is a ceiling of about sixty sessions that nobody chose.
+macOS allows 511 ptys (`kern.tty.ptmx_max`, read 2026-12-22): 2044 descriptors,
+and as many again for attached clients.
+
+In the daemon rather than in the unit (`SoftResourceLimits`, `LimitNOFILE=`):
+it covers an anchord started by hand and a unit written by an older build, the
+platforms cannot diverge, and the rendered registration does not change, so no
+`install` restarts a daemon to apply it. Sessions inherit the raised limit.
+
 ## Edge cases the implementation must handle
 
 - **Install is idempotent, and that has to mean *inert*.** Running it twice

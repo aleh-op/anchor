@@ -26,6 +26,8 @@ use crate::store::Store;
 
 /// Runs the daemon in the foreground until the listener fails.
 pub async fn run(paths: &Paths) -> Result<()> {
+    #[cfg(unix)]
+    raise_open_file_limit();
     paths.ensure_dirs()?;
     tracing::info!(
         data_dir = %paths.data_dir().display(),
@@ -95,6 +97,33 @@ pub async fn run(paths: &Paths) -> Result<()> {
             tracing::info!(signal, "stopping");
             Ok(())
         }
+    }
+}
+
+/// The open-file limit anchord asks for. Four descriptors per live session, so
+/// macOS's 511 ptys need 2044; docs/07-lifecycle.md has the arithmetic.
+#[cfg(unix)]
+const OPEN_FILES: libc::rlim_t = 4096;
+
+/// Raises the soft open-file limit to `OPEN_FILES`, or to the hard limit if
+/// that is lower. launchd starts an agent at 256.
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit fills an rlimit we own.
+    let mut rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    let want = OPEN_FILES.min(limit.rlim_max);
+    if rc == 0 && limit.rlim_cur < want {
+        limit.rlim_cur = want;
+        // SAFETY: setrlimit reads an rlimit we own.
+        rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    }
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(%error, "cannot raise the open-file limit; fewer sessions will fit");
     }
 }
 
