@@ -499,6 +499,10 @@ merged as #33.
    out reports `1 passed` while the checker says no fixture is compiled in.
    An ungated `a_windows_ci_run_keeps_the_fixture_ledger` makes the ledger
    mandatory under Windows CI, which is 5db5fbd's shape exactly.
+   Until 2026-12-22 this covered the ConPTY fixtures alone;
+   `every_transport_fixture_ran_to_completion` holds
+   `tests/windows_transport.rs` to the same ledger, and the CI step requires
+   each check to report `1 passed`, since libtest passes a name it cannot find.
 4. **Transport, input, permissions.** §4.1–§4.6 above, each with what
    proved it.
 5. **Autostart.** §4.7 above.

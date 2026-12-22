@@ -43,40 +43,10 @@
 //! was gated out, skipped, returned early or never registered is red, and so
 //! is a binary built where none of them exist at all.
 
-use std::collections::BTreeSet;
+#[path = "support/ledger.rs"]
+mod ledger;
 
-/// Where each fixture records that it reached its end.
-const LEDGER_VAR: &str = "ANCHOR_CONPTY_LEDGER";
-
-/// Records `fixture` as having run to completion. Call it last.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn completed(fixture: &str) {
-    use std::io::Write;
-    let Some(path) = std::env::var_os(LEDGER_VAR) else {
-        return;
-    };
-    let mut ledger = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .expect("opening the fixture ledger");
-    writeln!(ledger, "conpty::{fixture}").expect("writing the fixture ledger");
-}
-
-/// The fixtures this binary contains, by its own `--list`, so the expected
-/// set cannot drift from the real one the way a hand-kept list would.
-fn listed_conpty_fixtures() -> BTreeSet<String> {
-    let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-        .args(["--list", "--format", "terse"])
-        .output()
-        .expect("listing this binary's own tests");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| line.strip_suffix(": test"))
-        .filter(|name| name.starts_with("conpty::"))
-        .map(str::to_string)
-        .collect()
-}
+use ledger::LEDGER_VAR;
 
 /// The ungated half under CI on a Windows runner: the ledger must be on, or
 /// the check below has nothing to read and the fixtures prove only that they
@@ -105,35 +75,22 @@ fn a_windows_ci_run_keeps_the_fixture_ledger() {
 #[test]
 #[ignore = "reads the ledger the suite run wrote; CI runs it afterwards"]
 fn every_conpty_fixture_ran_to_completion() {
-    let listed = listed_conpty_fixtures();
-    assert!(
-        !listed.is_empty(),
-        "no ConPTY fixture is compiled into this binary (cfg(windows) = {}): the \
-         Windows PTY layer is untested",
-        cfg!(windows)
-    );
-    let path = std::env::var_os(LEDGER_VAR)
-        .unwrap_or_else(|| panic!("{LEDGER_VAR} is unset; there is no ledger to check"));
-    let ledger = std::fs::read_to_string(&path).unwrap_or_default();
-    let ran: BTreeSet<String> = ledger.lines().map(str::to_string).collect();
-    let missing: Vec<_> = listed.difference(&ran).collect();
-    assert!(
-        missing.is_empty(),
-        "listed but never ran to completion: {missing:?}. A fixture that was skipped, \
-         returned early, or does not call `completed` is not coverage"
-    );
-    eprintln!("{} ConPTY fixtures ran to completion", listed.len());
+    ledger::assert_every_fixture_completed("conpty");
 }
 
 #[cfg(windows)]
 mod conpty {
-    use super::completed;
     use std::path::PathBuf;
     use std::process::Command as StdCommand;
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
     use std::time::{Duration, Instant};
 
     use anchor::pty::{self, SpawnSpec, TerminalSession};
+
+    /// Records `fixture` as having run to completion. Call it last.
+    fn completed(fixture: &str) {
+        super::ledger::completed("conpty", fixture);
+    }
 
     /// How long a fixture may see *no* output before it gives up. A stall
     /// bound, not a budget: any progress resets it (docs/08-testing.md).

@@ -185,7 +185,8 @@ from the other side: libtest reports `ok`. teleport#108 had the second
 fixtures were built against both.
 
 **Record that each fixture reached its end, and check the record against
-the binary's own list.** `tests/pty_primitive_windows.rs` writes each
+the binary's own list.** Each of the two Windows suites
+(`tests/pty_primitive_windows.rs`, `tests/windows_transport.rs`) writes each
 fixture's name to a ledger as its *last statement* — not from a drop guard,
 which an early return would still run — and an ungated check lists the
 binary's fixtures with `--list` and fails unless every one is in the
