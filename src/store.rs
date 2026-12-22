@@ -228,6 +228,18 @@ impl Store {
         Ok(())
     }
 
+    /// Records the child's pid, known only once the spawn has returned.
+    ///
+    /// Unguarded: it stays true after the exit, and on a `lost` row it is the
+    /// only handle on a child that outlived the daemon.
+    pub fn set_pid(&self, id: &str, pid: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET pid = ?2 WHERE id = ?1",
+            rusqlite::params![id, pid],
+        )?;
+        Ok(())
+    }
+
     /// Records the size actually applied to a session's PTY.
     ///
     /// Guarded on a live row. Size is persisted off the thread that applied

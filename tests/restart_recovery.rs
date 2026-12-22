@@ -157,6 +157,10 @@ fn a_sigkilled_daemon_recovers_sessions_as_lost_with_readable_logs() {
     assert_eq!(session["state"], "lost");
     assert_eq!(session["lost_reason"], "daemon_restart");
     assert!(session["exited_at"].as_i64().is_some());
+    // Read back from the row: a live session would answer from memory. The
+    // pid is the only handle on a child that outlived the daemon.
+    assert!(created["pid"].is_u64(), "create reported no pid: {created}");
+    assert_eq!(session["pid"], created["pid"]);
     // Labels survive: a client's own state outlives the process.
     assert_eq!(session["labels"]["wm.item"], "mr:218");
 

@@ -207,6 +207,12 @@ impl SessionManager {
         })
         .map_err(|e| self.fail_row(&id, CreateError::Spawn(e)))?;
 
+        if let (Some(store), Some(pid)) = (&self.store, spawned.pid) {
+            if let Err(e) = lock(store).set_pid(&id, pid) {
+                warn!(session = %id, error = %e, "persisting the pid failed");
+            }
+        }
+
         let (exited_tx, exited) = watch::channel(false);
         let (eof_tx, eof) = watch::channel(false);
 
