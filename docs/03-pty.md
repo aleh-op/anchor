@@ -151,7 +151,7 @@ Policy:
 2. graceful: `killpg(pgid, SIGHUP)`, then `SIGTERM` to the child
 3. wait up to **5s**, reader still draining
 4. still alive → `killpg(pgid, SIGKILL)`
-5. wait **2s** more → give up, `EXITED`, `exit_code=null`,
+5. wait **2s** more → give up, `LOST`, `exit_code=null`,
    `lost_reason="kill_timeout"`
 6. on the reaper's `wait()` returning: flush + fsync log, record
    `exited_at`, `exit_code`, emit `exit` to subscribers, close them. Reader

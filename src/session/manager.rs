@@ -451,6 +451,26 @@ fn trace_log_events(id: &SessionId, events: &[LogEvent]) {
     }
 }
 
+/// What an exit is recorded as: state, exit code, lost reason.
+///
+/// Without a status the daemon cannot say how the child ended, which is
+/// `lost`, not `exited` (docs/02-model.md).
+fn final_state(exit: &pty::PtyExit) -> (State, Option<i32>, Option<&'static str>) {
+    match (&exit.status, exit.lost_reason) {
+        // Converted by the PTY layer, which is the one place that knows a
+        // Windows exit code is a full DWORD.
+        (Some(status), _) => (State::Exited, Some(pty::exit_code(status)), None),
+        (None, Some(pty::LostReason::KillTimeout)) => {
+            (State::Lost, None, Some(lost_reason::KILL_TIMEOUT))
+        }
+        // `PtyExit` promises a reason whenever there is no status; a missing
+        // one is still an exit nobody observed.
+        (None, Some(pty::LostReason::WaitError) | None) => {
+            (State::Lost, None, Some(lost_reason::WAIT_ERROR))
+        }
+    }
+}
+
 /// Consumes `exit_rx` on its own thread — block on a channel, never poll.
 /// This is the only thing that moves a session to `exited`, and it fires off
 /// the reaper's `wait()`, never off reader EOF.
@@ -467,27 +487,12 @@ fn spawn_exit_listener(
             // panic here.
             let Ok(exit) = exit_rx.recv() else { return };
 
-            let (exit_code, reason) = match exit.status {
-                // Converted by the PTY layer, which is the one place that
-                // knows a Windows exit code is a full DWORD.
-                Some(status) => (Some(pty::exit_code(&status)), None),
-                // No status means the child was never observed exiting: a kill
-                // timeout, or a `wait()` that errored. Neither leaves an exit
-                // code, and both are recorded as `kill_timeout`.
-                None => (None, Some(lost_reason::KILL_TIMEOUT)),
-            };
+            let (state, exit_code, reason) = final_state(&exit);
 
             let exited_at = crate::now_ms();
             {
                 let mut runtime = session.runtime.lock();
-                // A kill timeout means the child was signalled and never
-                // observed exiting, so the daemon cannot say how it ended:
-                // that is `lost`, not `exited`. See docs/02-model.md.
-                runtime.state = if reason == Some(lost_reason::KILL_TIMEOUT) {
-                    State::Lost
-                } else {
-                    State::Exited
-                };
+                runtime.state = state;
                 runtime.exit_code = exit_code;
                 runtime.lost_reason = reason;
                 runtime.exited_at = Some(exited_at);
@@ -570,4 +575,63 @@ fn resolve_executable(command: &str, cwd: &Path, login_shell: bool) -> bool {
         }
     }
     login_shell && pty::resolves_in_login_shell(command, cwd)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Both exits with no status, from the listener to the stored row. A real
+    /// kill timeout needs a child SIGKILL cannot end, so the PTY layer's
+    /// verdict is handed to the listener directly.
+    #[test]
+    fn an_unobserved_exit_is_lost_and_says_which_kind() {
+        for (verdict, want) in [
+            (pty::LostReason::KillTimeout, "kill_timeout"),
+            (pty::LostReason::WaitError, "wait_error"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = crate::paths::Paths::new(dir.path(), dir.path().join("unused.sock"));
+            paths.ensure_dirs().unwrap();
+            let store = Arc::new(StdMutex::new(Store::open(&paths).unwrap()));
+            let manager = SessionManager::new(paths.sessions_dir()).with_store(Arc::clone(&store));
+            let session = manager
+                .create(
+                    &SpawnSpec {
+                        command: "/bin/sleep".into(),
+                        args: vec!["300".into()],
+                        cwd: dir.path().to_path_buf(),
+                        env: BTreeMap::new(),
+                        cols: 80,
+                        rows: 24,
+                        login_shell: false,
+                    },
+                    BTreeMap::new(),
+                )
+                .unwrap();
+
+            // Never reaped here: this session's own listener must stay parked
+            // so the injected verdict is the only one recorded.
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            tx.send(pty::PtyExit {
+                status: None,
+                lost_reason: Some(verdict),
+            })
+            .unwrap();
+            let kept_pty = session.pty.lock().take();
+            spawn_exit_listener(Arc::clone(&session), rx, Some(Arc::clone(&store))).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !*session.exited.borrow() {
+                assert!(std::time::Instant::now() < deadline, "no exit was recorded");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+
+            let row = lock(&store).get(&session.id).unwrap().unwrap();
+            assert_eq!(row.state, State::Lost, "{want}");
+            assert_eq!(row.lost_reason.as_deref(), Some(want));
+            assert_eq!(row.exit_code, None, "{want}");
+
+            pty::TerminalSession::terminate(&kept_pty.unwrap()).unwrap();
+        }
+    }
 }

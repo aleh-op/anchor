@@ -63,6 +63,7 @@ pub mod lost_reason {
     pub const DAEMON_RESTART: &str = "daemon_restart";
     pub const SPAWN_FAILED: &str = "spawn_failed";
     pub const KILL_TIMEOUT: &str = "kill_timeout";
+    pub const WAIT_ERROR: &str = "wait_error";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

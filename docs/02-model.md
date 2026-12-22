@@ -78,6 +78,7 @@ reason belongs to:
 |---|---|---|
 | `spawn_failed` | `EXITED` | it never started. That is a complete account. |
 | `kill_timeout` | `LOST` | it was killed and never observed exiting. The daemon does not know what happened to it. |
+| `wait_error` | `LOST` | the OS refused to report the exit (`wait()` failed). The daemon may never have tried to kill it. |
 | `daemon_restart` | `LOST` | the PTY lost its master with the daemon; whatever the child did last was never seen. |
 
 An earlier version of this doc listed `spawn_failed` under `LOST` in one

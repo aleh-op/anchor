@@ -891,7 +891,7 @@ fn control_thread_main(
                         }
                         match wait_for_child_exited(control_rx, Instant::now() + KILL_WAIT) {
                             Some(result) => pty_exit_from_wait(result),
-                            // Step 5: give up. Exited, with no exit code.
+                            // Step 5: give up, with no exit code.
                             None => PtyExit {
                                 status: None,
                                 lost_reason: Some(LostReason::KillTimeout),
