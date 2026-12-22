@@ -17,12 +17,26 @@ references (teleport's own docs) are reported as skipped rather than
 checked -- teleport is not present in CI, and a checker that silently
 ignored them would be claiming more coverage than it has.
 
+With `--issues` (CI runs it so; it needs `gh` and a network) it also reads the
+issue tracker, which goes stale in both directions:
+
+- every `#N`, `anchor#N` and `teleport#N` in the tree names an issue or pull
+  request that exists. A missing one fails.
+- an open issue's body is held to the same rules as the tree. That is printed
+  as a warning and never fails: anyone can edit an issue, and a push must not
+  go red for text it does not contain.
+
+It cannot tell that an issue exists and is the wrong one. `#1` was cited five
+times for findings it never had (#49).
+
 The suite must not be able to pass by not running (docs/08-testing.md), so
 finding no references at all is a failure. A path typo in this script would
 otherwise read as a clean bill of health.
 """
 
+import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -62,6 +76,26 @@ SOURCE_CITATION = re.compile(
     r"(?<![\w/-])((?:src|tests|scripts)/[\w./-]+\.(?:rs|py))(:[\d,-]*\d)?"
 )
 
+# A bare `paths.rs:77`: the same line-number ban, for a file named without its
+# directory. Only a name this repo has; teleport's are its own business.
+BARE_CITATION = re.compile(r"(?<![\w/.-])(\w+\.(?:rs|py))(:[\d,-]*\d)")
+OWN_NAMES = {
+    p.name
+    for d in ("src", "tests", "scripts")
+    for p in (ROOT / d).rglob("*")
+    if p.suffix in {".rs", ".py"}
+}
+
+# `#12`, `anchor#12`, `teleport#12`. The lookbehind keeps out URL fragments,
+# `docs/x.md#4-heading` and teleport's `#W1`-style spike ids.
+ISSUE_REFERENCE = re.compile(r"(?<![\w/#&.)-])(anchor|teleport)?#(\d+)\b(?!-)")
+# "teleport's Windows build break (its #107)".
+THEIRS = re.compile(r"teleport\S*[^.;]*\bits $")
+
+TELEPORT = "alehatsman/teleport"
+# Prose about issues, but not a place other citations are written.
+ISSUE_SOURCES = [*SOURCES, *ROOT.glob(".github/workflows/*.yml")]
+
 
 def source_problems(line: str, where: str) -> tuple[int, list[str]]:
     """Source citations must name a file that exists, and never a line number.
@@ -85,7 +119,91 @@ def source_problems(line: str, where: str) -> tuple[int, list[str]]:
                 f"{where} -> {path}{lineno} "
                 f"(line numbers rot silently; name the symbol instead)"
             )
+    for match in BARE_CITATION.finditer(line):
+        if match.group(1) not in OWN_NAMES or "teleport" in line[: match.start()]:
+            continue
+        checked += 1
+        found.append(
+            f"{where} -> {match.group(0)} "
+            f"(line numbers rot silently; name the symbol instead)"
+        )
     return checked, found
+
+
+def doc_problems(
+    line: str, where: str, anchors: dict[Path, set[str]]
+) -> tuple[int, int, list[str]]:
+    """Doc citations must name a file that exists and a heading in it."""
+    checked, skipped, found = 0, 0, []
+    for match in CITATION.finditer(line):
+        if CROSS_REPO.search(line[: match.start()]):
+            skipped += 1
+            continue
+
+        checked += 1
+        target = ROOT / "docs" / match.group(1)
+        if not target.exists():
+            found.append(f"{where} -> {match.group(1)} (no such file)")
+            continue
+
+        fragment = match.group(2)
+        if fragment is None:
+            continue
+        if target not in anchors:
+            anchors[target] = anchors_of(target)
+        if fragment[1:] not in anchors[target]:
+            found.append(f"{where} -> {match.group(1)}{fragment} (no such heading)")
+    return checked, skipped, found
+
+
+def gh(*args: str) -> str:
+    return subprocess.run(
+        ["gh", *args], cwd=ROOT, check=True, capture_output=True, text=True
+    ).stdout
+
+
+def issue_numbers(repo: str) -> set[int]:
+    """Every issue and pull request number in `repo`: they share one sequence."""
+    listed = gh(
+        "api", "--paginate", f"repos/{repo}/issues?state=all&per_page=100",
+        "--jq", ".[].number",
+    )
+    return {int(n) for n in listed.split()}
+
+
+def issue_reference_problems() -> tuple[int, list[str]]:
+    """Every issue the tree cites must exist in the repo it is cited from."""
+    known = {"": issue_numbers("{owner}/{repo}"), "teleport": issue_numbers(TELEPORT)}
+    checked, found = 0, []
+    for source in sorted(set(ISSUE_SOURCES)):
+        for lineno, line in enumerate(
+            source.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            for match in ISSUE_REFERENCE.finditer(line):
+                theirs = match.group(1) == "teleport" or (
+                    match.group(1) is None and THEIRS.search(line[: match.start()])
+                )
+                checked += 1
+                if int(match.group(2)) not in known["teleport" if theirs else ""]:
+                    found.append(
+                        f"{source.relative_to(ROOT)}:{lineno} -> {match.group(0)} "
+                        f"(no such issue{' in teleport' if theirs else ''})"
+                    )
+    return checked, found
+
+
+def issue_body_problems(anchors: dict[Path, set[str]]) -> tuple[int, list[str]]:
+    """The tree's citation rules, applied to the body of every open issue."""
+    issues = json.loads(
+        gh("issue", "list", "--state", "open", "--limit", "500", "--json", "number,body")
+    )
+    found = []
+    for issue in issues:
+        for line in issue["body"].splitlines():
+            where = f"issue #{issue['number']}"
+            found.extend(source_problems(line, where)[1])
+            found.extend(doc_problems(line, where, anchors)[2])
+    return len(issues), found
 
 
 def slugify(heading: str) -> str:
@@ -118,32 +236,29 @@ def main() -> int:
             checked += source_checked
             problems.extend(found)
 
-            for match in CITATION.finditer(line):
-                if CROSS_REPO.search(line[: match.start()]):
-                    skipped += 1
-                    continue
-
-                checked += 1
-                target = ROOT / "docs" / match.group(1)
-                if not target.exists():
-                    problems.append(f"{where} -> {match.group(1)} (no such file)")
-                    continue
-
-                fragment = match.group(2)
-                if fragment is None:
-                    continue
-                if target not in anchors:
-                    anchors[target] = anchors_of(target)
-                if fragment[1:] not in anchors[target]:
-                    problems.append(
-                        f"{where} -> {match.group(1)}{fragment} (no such heading)"
-                    )
+            docs_checked, docs_skipped, found = doc_problems(line, where, anchors)
+            checked += docs_checked
+            skipped += docs_skipped
+            problems.extend(found)
 
     # The guard that stops this passing by not running. A broken glob or a
     # moved directory lands here rather than printing a clean result.
     if checked == 0:
         print("FAIL: no citations found at all -- this checker is not reading anything")
         return 1
+
+    if "--issues" in sys.argv[1:]:
+        references, found = issue_reference_problems()
+        problems.extend(found)
+        if references == 0:
+            problems.append("no issue references found at all -- the pattern is broken")
+        bodies, stale = issue_body_problems(anchors)
+        for problem in stale:
+            print(f"::warning::{problem}")
+        print(
+            f"{references} issue references checked, "
+            f"{bodies} open issues read, {len(stale)} stale citations in them"
+        )
 
     for problem in problems:
         print(f"FAIL: {problem}")

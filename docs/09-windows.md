@@ -543,7 +543,8 @@ Three options:
   keeps "the OS is the boundary, not anchor" true. Costs a Windows security
   descriptor in `server.rs` and the §4.2/§4.3 hardening.
 - **(b) Default pipe security.** Cheapest, and wrong: the default grants more
-  than the owner, which would make the `paths.rs:77` transcript claim false
+  than the owner, which would make the transcript claim on `ensure_dirs`
+  (`src/paths.rs`) false
   on Windows.
 - **(c) A token, like teleport's.** Portable and uniform, but it is anchor
   acquiring authentication — a far larger scope change than (a), and it would

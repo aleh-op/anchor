@@ -150,6 +150,12 @@ jobs:
     # Twenty-five doc citations pointed at headings that do not exist before
     # anything read them (#17).
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
-      - run: python3 scripts/check-citations.py
+      - run: python3 scripts/check-citations.py --issues
+        env:
+          GH_TOKEN: ${{ github.token }}

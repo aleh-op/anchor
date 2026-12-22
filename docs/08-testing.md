@@ -232,6 +232,10 @@ Three habits, all cheap:
   other repo's problem the moment it is restated here as fact. Both of
   today's stale notes were accurate when written, in a repo that had since
   fixed them and not told anyone.
+- **Let a machine follow what it can.** `scripts/check-citations.py` checks
+  file and heading citations, bans line numbers, and with `--issues` checks
+  that every cited issue exists. Whether it is the *right* issue is still a
+  reader's job.
 - **Prefer a reference that resolves to nothing over one that resolves to
   the wrong thing.** `S4` looked like GitHub issue #4; issue #4 exists, is
   closed, and is in the same subsystem on an adjacent date. A dangling
