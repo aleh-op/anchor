@@ -248,3 +248,25 @@ fn a_short_write_caps_at_the_real_file_length() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Owner-only holds for a log and a directory that were already there, not
+/// only for ones this open creates.
+#[cfg(unix)]
+#[test]
+fn an_existing_log_and_directory_are_narrowed_to_their_owner() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("session");
+    let log = dir.join(anchor::log::LOG_FILE_NAME);
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(&log, b"old").unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let _open =
+        anchor::log::OutputLog::open(&dir, anchor::log::LogLimits::default()).expect("open");
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&log), 0o600);
+}

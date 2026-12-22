@@ -62,13 +62,28 @@ pub fn open(path: &Path) -> Result<Connection> {
     // `the_data_dir_is_owner_only_on_windows` in `tests/windows_transport.rs`.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
             .open(path)
             .with_context(|| format!("creating {}", path.display()))?;
+        crate::paths::restrict_file(&file, path)?;
+        // By path, not by handle: closing any descriptor on these would drop
+        // the locks SQLite holds through its own.
+        for suffix in ["-wal", "-shm"] {
+            let mut sibling = path.as_os_str().to_os_string();
+            sibling.push(suffix);
+            match std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o600)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| {
+                        format!("setting owner-only permissions on {}", sibling.display())
+                    });
+                }
+                _ => {}
+            }
+        }
     }
     let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
 
@@ -235,11 +250,22 @@ mod tests {
         conn.execute_batch("CREATE TABLE touch (x); INSERT INTO touch VALUES (1);")
             .unwrap();
 
-        for suffix in ["", "-wal", "-shm"] {
-            let file = dir.path().join(format!("anchor.db{suffix}"));
-            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "{} has mode {mode:o}", file.display());
+        let files = ["", "-wal", "-shm"].map(|s| dir.path().join(format!("anchor.db{s}")));
+        let assert_owner_only = |when: &str| {
+            for file in &files {
+                let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{when}: {} has mode {mode:o}", file.display());
+            }
+        };
+        assert_owner_only("created");
+
+        // Files an older build or a careless copy left readable are narrowed
+        // too. The first connection stays open so the WAL files survive.
+        for file in &files {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
+        let _reopened = open(&path).unwrap();
+        assert_owner_only("reopened");
     }
 
     /// Migrations are forward-only, so a database from a newer build is

@@ -137,24 +137,43 @@ pub fn default_pipe_name() -> Result<PathBuf> {
     Ok(PathBuf::from(format!(r"\\.\pipe\anchor-{sid}")))
 }
 
-/// Creates a directory and narrows it to `0700`.
+/// Creates a directory at `0700`, and narrows one that already exists.
 ///
 /// The permissions are applied whether or not this call created it: a data
 /// dir from an older build, or one a careless `mkdir` left at `0755`, is
-/// exactly the case worth correcting.
+/// exactly the case worth correcting. Created narrow rather than narrowed
+/// after, so the umask never decides, and `fchmod` on the opened directory,
+/// so what is narrowed is what was opened.
 #[cfg(unix)]
-fn create_owner_only(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+pub(crate) fn create_owner_only(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(dir)
+        .and_then(|d| d.set_permissions(std::fs::Permissions::from_mode(0o700)))
         .with_context(|| format!("setting owner-only permissions on {}", dir.display()))
+}
+
+/// Narrows an open file to `0600`. `OpenOptions::mode` applies only to a file
+/// that call creates; one that already existed keeps whatever it had.
+#[cfg(unix)]
+pub(crate) fn restrict_file(file: &std::fs::File, path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("setting owner-only permissions on {}", path.display()))
 }
 
 /// Creates a directory and narrows its DACL to this user alone -- the
 /// Windows spelling of `0700`, applied whether or not it is new for the
 /// same reason.
 #[cfg(windows)]
-fn create_owner_only(dir: &Path) -> Result<()> {
+pub(crate) fn create_owner_only(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     crate::winsec::restrict_to_current_user(dir)
 }

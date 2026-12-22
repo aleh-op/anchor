@@ -29,7 +29,7 @@
 //! lock the PTY reader thread needs, and a slow disk stalls the syncer rather
 //! than the terminal.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -149,7 +149,8 @@ impl OutputLog {
     /// the recovery rule for a stream that ran ahead of a capped file lives
     /// in one place, `Store::reconcile_output_bytes`.
     pub fn open(dir: &Path, limits: LogLimits) -> Result<Self> {
-        create_dir_owner_only(dir)?;
+        // Owner-only itself, rather than relying on the data dir above it.
+        crate::paths::create_owner_only(dir)?;
         let path = dir.join(LOG_FILE_NAME);
         let mut options = OpenOptions::new();
         options.create(true).append(true);
@@ -163,6 +164,8 @@ impl OutputLog {
         let file = options
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
+        #[cfg(unix)]
+        crate::paths::restrict_file(&file, &path)?;
         let file_len = file
             .metadata()
             .with_context(|| format!("stat {}", path.display()))?
@@ -460,26 +463,10 @@ impl LogReader {
     }
 }
 
-/// `<data_dir>` is already `0700`; session directories under it match rather
-/// than relying on the parent (docs/01-scope.md).
-fn create_dir_owner_only(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("setting owner-only permissions on {}", dir.display()))?;
-    }
-    // The data dir's DACL is inheritable, so this already holds; set
-    // explicitly anyway, for the same not-relying-on-the-parent reason.
-    #[cfg(windows)]
-    crate::winsec::restrict_to_current_user(dir)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
