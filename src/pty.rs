@@ -698,7 +698,9 @@ fn reader_thread_main(
 /// the first thing conhost writes, before the child can have written
 /// anything, so the budget only ever covers conhost's own burst. A build
 /// that does not emit the query exhausts the budget harmlessly.
-#[cfg(windows)]
+///
+/// Compiled for tests everywhere: nothing in it is Windows but the need for it.
+#[cfg(any(windows, test))]
 struct ConptyDsrProbe {
     inner: Box<dyn Read + Send>,
     write_tx: SyncSender<Vec<u8>>,
@@ -706,11 +708,14 @@ struct ConptyDsrProbe {
     /// output either side of the query, or everything scanned once the budget
     /// ran out without a match.
     pending: Vec<u8>,
+    /// How many of `pending`'s last bytes may be the start of a query split
+    /// across two reads, and so wait for the next one.
+    held: usize,
     scanned: usize,
     done: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 impl ConptyDsrProbe {
     const QUERY: &'static [u8] = b"\x1b[6n";
     /// A fixed reply: `portable-pty` exposes no way to ask where the cursor
@@ -726,18 +731,50 @@ impl ConptyDsrProbe {
             inner,
             write_tx,
             pending: Vec::new(),
+            held: 0,
             scanned: 0,
             done: false,
         }
     }
+
+    /// Queues the reply without waiting: this is the PTY reader thread, which
+    /// never may (docs/03-pty.md#the-rule).
+    ///
+    /// A full queue is a client that typed before the handshake. A thread of
+    /// its own takes the wait then. Going behind those keystrokes is fine:
+    /// they share one pipe, which conhost reads in order.
+    fn reply(&self) {
+        let Err(mpsc::TrySendError::Full(reply)) = self.write_tx.try_send(Self::REPLY.to_vec())
+        else {
+            return; // queued, or the writer is gone and the session with it
+        };
+        let write_tx = self.write_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pty-dsr-reply".into())
+            .spawn(move || {
+                let _ = write_tx.send(reply);
+            });
+        if let Err(e) = spawned {
+            warn!(error = %e, "cannot answer the ConPTY handshake; the session may hang");
+        }
+    }
+
+    /// The length of the longest tail of `bytes` that could begin the query.
+    fn partial_query(bytes: &[u8]) -> usize {
+        (1..Self::QUERY.len())
+            .rev()
+            .find(|&n| bytes.ends_with(&Self::QUERY[..n]))
+            .unwrap_or(0)
+    }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 impl Read for ConptyDsrProbe {
     fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
         loop {
-            if !self.pending.is_empty() {
-                let n = self.pending.len().min(buf.len());
+            let ready = self.pending.len() - self.held;
+            if ready > 0 {
+                let n = ready.min(buf.len());
                 buf[..n].copy_from_slice(&self.pending[..n]);
                 self.pending.drain(..n);
                 return Ok(n);
@@ -747,28 +784,30 @@ impl Read for ConptyDsrProbe {
             }
 
             let mut tmp = [0u8; 256];
-            let n = self.inner.read(&mut tmp)?;
-            if n == 0 {
-                return Ok(0); // EOF before any handshake: nothing to answer
-            }
+            let n = match self.inner.read(&mut tmp) {
+                Ok(n) => n,
+                // Held bytes are output that has nothing left to wait for.
+                // They go first; the next read reports the failure itself.
+                Err(e) if self.held > 0 && e.kind() != std::io::ErrorKind::Interrupted => 0,
+                Err(e) => return Err(e),
+            };
             self.pending.extend_from_slice(&tmp[..n]);
             self.scanned += n;
+            self.held = 0;
 
             if let Some(pos) = self
                 .pending
                 .windows(Self::QUERY.len())
                 .position(|w| w == Self::QUERY)
             {
-                // A blocking send, kept from teleport: it is one message at
-                // session start, and the writer drains into conhost's input
-                // pipe, which conhost is reading -- it is waiting on exactly
-                // this. If the writer is already gone the session is too.
-                let _ = self.write_tx.send(Self::REPLY.to_vec());
+                self.reply();
                 // The query is conhost's, not the session's output.
                 self.pending.drain(pos..pos + Self::QUERY.len());
                 self.done = true;
-            } else if self.scanned >= Self::PROBE_BYTE_BUDGET {
+            } else if n == 0 || self.scanned >= Self::PROBE_BYTE_BUDGET {
                 self.done = true;
+            } else {
+                self.held = Self::partial_query(&self.pending);
             }
         }
     }
@@ -1249,8 +1288,8 @@ mod reader_tests {
     }
 }
 
-#[cfg(all(test, windows))]
-mod windows_tests {
+#[cfg(test)]
+mod dsr_probe_tests {
     use super::*;
     use std::sync::mpsc::sync_channel;
 
@@ -1316,6 +1355,60 @@ mod windows_tests {
         assert_eq!(&out[..filler.len()], &filler[..], "scanned bytes were lost");
         assert!(out.ends_with(b"\x1b[6n"));
     }
+
+    /// The query is found wherever a read happens to cut it.
+    #[test]
+    fn a_query_split_across_reads_is_still_answered() {
+        for cut in 1..ConptyDsrProbe::QUERY.len() {
+            let (head, tail) = ConptyDsrProbe::QUERY.split_at(cut);
+            let (out, replies) = probe(&[&[b"ab", head].concat(), tail, b"hello"]);
+            assert_eq!(out, b"abhello", "cut at {cut}");
+            assert_eq!(replies.len(), 1, "cut at {cut}: conhost was not answered");
+        }
+    }
+
+    /// Output that merely looks like the start of the query is delivered, on
+    /// the next read or at the end of the stream.
+    #[test]
+    fn a_false_start_is_not_lost() {
+        let (out, replies) = probe(&[b"\x1b[6", b"1m"]);
+        assert_eq!(out, b"\x1b[61m");
+        assert!(replies.is_empty());
+
+        let (out, _) = probe(&[b"bye\x1b["]);
+        assert_eq!(out, b"bye\x1b[");
+    }
+
+    /// The reader thread never waits, not even to answer the handshake: a
+    /// client that filled the write queue first would otherwise wedge it.
+    #[test]
+    fn a_full_write_queue_does_not_block_the_reader() {
+        let (tx, rx) = sync_channel(1);
+        tx.send(b"typed early".to_vec()).unwrap();
+        let script = vec![b"\x1b[6n".to_vec(), b"hello".to_vec()];
+        let mut probe = ConptyDsrProbe::new(Box::new(Chunks(script.into_iter())), tx);
+
+        let (done_tx, done_rx) = sync_channel(1);
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            probe.read_to_end(&mut out).unwrap();
+            let _ = done_tx.send(out);
+        });
+        let out = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the reader is waiting on the write queue");
+        assert_eq!(out, b"hello");
+        assert_eq!(
+            rx.iter().collect::<Vec<_>>(),
+            [&b"typed early"[..], b"\x1b[1;1R"],
+            "the reply never reached the writer"
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
 
     /// The hard-kill arm, which no ConPTY fixture reaches on its own: closing
     /// the console ends everything the fixtures can spawn, so step 4 never
